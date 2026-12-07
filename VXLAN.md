@@ -14,6 +14,26 @@
 - `vxN` 的 MAC 固定為 `02:00:00:00:00:0N`，server 容器重建後用戶端不必重新解析 gateway。
 - 同一個 `SERVICE_ID` 可以同時掛多個用戶端：內層 MAC 不同，各自獨立。
 
+## FDB 與 flood entry
+
+`vxN` 沒有加入 multicast group，所以 kernel 遇到廣播/多播/未知單播時，只會複製給
+FDB 裡 MAC 為 `00:00:00:00:00:00` 的 remote（flood entry）。kernel 會從 ingress 學
+`內層 MAC -> 外層端點`，但**不會**把它加進 flood 清單，這一小段必須由 daemon 補。
+
+daemon 啟動時先 dump 一次 `bridge fdb show` 補齊，然後訂閱
+`bridge monitor fdb`，之後任何 FDB 變動只對該裝置做一次 dump + diff：
+
+| 事件 | 動作 |
+|---|---|
+| 新的 remote 被學到 | 立刻 append `00:00:00:00:00:00 dst <remote>` |
+| remote 的最後一筆 MAC 消失 | 刪掉該 flood entry |
+| monitor 行程結束 | warn 一行，1 秒後重新 dump 種回並重新訂閱 |
+| 出現無法解析的輸出 | 視為 netlink 緩衝區溢出，全部重新 dump |
+
+平常完全沒有輪詢，閒置時成本是零。`VXLAN_AGEING`（預設 86400）決定「學到的
+unicast entry 多久過期」，flood entry 的移除也就跟著那個時間走。
+
+
 ## 封包長什麼樣
 
 ```text
@@ -32,7 +52,7 @@ kernel 的 VXLAN 只會用「裝置設定的 dstport」送包，來源埠是每�
 | 位置 | 問題 | 解法 | 需要的能力 |
 |---|---|---|---|
 | client | 來源埠亂數，回程被 NAT 送到沒人聽的埠 | `tc` `pedit` 把來源埠固定成 30720 | `NET_ADMIN` |
-| server | 目的埠固定 30720（NAT 的對外埠不是它）、來源埠亂數 | tc eBPF `rewrite` 依學到的對外埠改寫 | `NET_ADMIN` + `SYS_ADMIN` |
+| server | 目的埠固定 30720（NAT 的對外埠不是它）、來源埠亂數 | tc eBPF `rewrite` 依學到的對外埠改寫 | `NET_ADMIN` + `BPF` + `PERFMON` |
 
 server 端的 eBPF（`ebpf/vxlan_nat.c`，用 aya 載入）：
 
@@ -133,9 +153,22 @@ keepalive：client 每 5 秒（前一分鐘）／15 秒 ping 內層 gateway 的 
 
 ```yaml
 cap_add:
-  - NET_ADMIN
-  - SYS_ADMIN    # 載入 sched_cls eBPF 用；CAP_BPF 在目前 kernel 上不夠
+  - NET_ADMIN    # vxlan 裝置、FDB、ip rule、nft
+  - BPF          # BPF_PROG_LOAD
+  - PERFMON      # verifier 只讓 perfmon_capable() 做封包指標算術
 ```
+
+`SYS_ADMIN` 不需要。只給 `BPF` 會在 `BPF_PROG_LOAD` 拿到 EACCES，verifier log 停在
+`pointer arithmetic with it prohibited for !root`：那個 `!root` 判斷是
+`perfmon_capable()`，也就是 `CAP_PERFMON` 或 `CAP_SYS_ADMIN`，所以補 `PERFMON` 就夠。
+
+兩個程式 attach 完之後，`src/network/caps.rs` 在建立 tokio runtime **之前**把
+`CAP_BPF`、`CAP_PERFMON`（以及 `SYS_ADMIN`，若有）從 bounding / permitted / effective /
+inheritable 全部移除。capability 是 per-thread，先開 runtime 再 drop 只會 drop 到主執行緒，
+其他 worker 還留著，所以順序不能反。
+
+之後的行程只剩 `NET_ADMIN` 等 Docker 預設能力，載入新的 eBPF 程式會失敗；
+已 attach 的兩個程式靠 fd 活著，照常運作。
 
 若 eBPF 載入失敗，daemon 只會 warn，VXLAN 對「不在 NAT 後」的用戶端仍然可用。
 
@@ -163,8 +196,11 @@ VXLAN 與 SOCKS 共用同一組 ppp 出口。
 | 同一 NAT 後兩個用戶端（不同 `SERVICE_ID`） | 全通，各自走對 ppp |
 | 同一 NAT 後兩個用戶端（同 `SERVICE_ID`） | 全通，server FDB 兩組 MAC |
 | server 重建 | 非 NAT 5 秒、NAT 5 秒恢復 |
+| 新 remote 加入 flood 清單 | 首包後 ~0.5 秒內（含容器啟動），事件驅動 |
+| `bridge monitor fdb` 被殺 | warn 一行、1 秒後重訂閱並重新 dump |
 | `nft -f` 重跑 | maxseg 1 條、masquerade 2 條（ip/ip6） |
 | client 重跑 `init.sh` | tc filter 1 條、位址不重複 |
+| eBPF attach 後 drop 能力 | `CapBnd`/`CapEff` 已無 `BPF`、`PERFMON`、`SYS_ADMIN`，NAT 用戶端照常通 |
 | `ip rule` 重啟後 | v4 7 條、v6 7 條 |
 | Tailscale bypass | 標記流量：LAN 前綴走 eth0、其余走 vx0（v4 / v6 都驗過） |
 | client 重跑 `init.sh` | 規則不重複 |
@@ -175,12 +211,13 @@ VXLAN 與 SOCKS 共用同一組 ppp 出口。
 2. server：`docker compose pull && docker compose up -d`。
 3. 檢查：
    ```sh
-   docker logs <server> | grep ebpf          # learn / rewrite attached
+   docker logs <server> | grep ebpf          # learn / rewrite attached ... (tcx 或 netlink)
    docker exec <server> ip -br link | grep vx
    docker exec <server> ip rule show | grep iif
-   docker exec <server> tc filter show dev eth0 ingress
-   docker exec <server> tc filter show dev eth0 egress
+   docker exec <server> grep CapBnd /proc/$(pidof ppproxy)/status   # 不該有 BPF/PERFMON
    ```
+   kernel >= 6.6 時 aya 用 tcx attach，`tc filter show dev eth0 ingress` 會是空的，這是正常的；
+   只有 kernel < 6.6 才看得到 `tc filter` 條目，log 會標 `netlink`。
 4. 用戶端：`pull && up -d --force-recreate`，確認 log 有 `Outer iface` 與 `WAN` 不出現。
 5. 驗證：不同 `SERVICE_ID` 的容器看到不同對外 IP；`curl --socks5-hostname <server>:808N` 仍可用。
 
@@ -194,6 +231,8 @@ VXLAN 與 SOCKS 共用同一組 ppp 出口。
 ## 已知限制
 
 - 外層只支援 IPv4（server 對內只有一個 IPv4；client 的 pedit 只比對 `protocol ip`）。
+- server kernel 需 >= 5.8 才有 `CAP_BPF` / `CAP_PERFMON`；更舊的 kernel 只能用 `cap_add: [SYS_ADMIN]`，
+  但這樣就沒有 attach 後 drop 的保護。
 - client 端需要 kernel 支援 `act_pedit`（一般發行版都有，缺少時 log 會警告）。
 - 同一個外層 IP 後面有多個用戶端時，server 主動發出的廣播/NDP 只會送到「最後學到的埠」；
   回程 unicast 不受影響，而且 client 的 keepalive 會持續刷新 neighbour，所以會自行恢復。

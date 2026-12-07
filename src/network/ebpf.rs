@@ -9,12 +9,21 @@
 use anyhow::{Context, Result, anyhow};
 use aya::EbpfLoader;
 use aya::maps::Array;
+use aya::programs::LinkOrder;
 use aya::programs::SchedClassifier;
-use aya::programs::tc::{TcAttachType, qdisc_add_clsact};
+use aya::programs::tc::{NlOptions, TcAttach, TcAttachType, qdisc_add_clsact};
+use aya::util::KernelVersion;
 use log::{debug, info};
 use std::ffi::CString;
 
 const DEFAULT_OBJECT: &str = "/app/vxlan_nat.o";
+
+/// tcx exists since 6.6; below that tc filters go through netlink.
+fn tcx_supported() -> bool {
+    KernelVersion::current()
+        .map(|version| version >= KernelVersion::new(6, 6, 0))
+        .unwrap_or(false)
+}
 
 /// Load and attach both tc programs, and seed the vxlan port they match on.
 ///
@@ -55,8 +64,29 @@ pub fn init(interface: &str, port: u32) -> Result<()> {
             .try_into()?;
         prog.load()
             .with_context(|| format!("eBPF verifier rejected {program}"))?;
-        prog.attach(name.as_c_str(), attach)?;
-        info!("ebpf: {program} attached to {interface} ({attach:?})");
+        // Select the backend explicitly instead of letting aya guess, so the
+        // log line tells the operator whether `tc filter show` is meaningful:
+        // tcx links do not show up as tc filters.
+        let link = if tcx_supported() {
+            prog.attach(
+                name.as_c_str(),
+                TcAttach::Tcx {
+                    attach_type: attach,
+                    order: LinkOrder::default(),
+                },
+            )?;
+            "tcx"
+        } else {
+            prog.attach(
+                name.as_c_str(),
+                TcAttach::Netlink {
+                    parent: attach.into(),
+                    options: NlOptions::default(),
+                },
+            )?;
+            "netlink"
+        };
+        info!("ebpf: {program} attached to {interface} ({attach:?}, {link})");
     }
 
     // aya detaches the links when `Ebpf` drops; keep them for the process life.

@@ -4,10 +4,12 @@ services:
     init: true
     cap_add:
       - NET_ADMIN
-      # Loading the tc programs in ebpf/ needs CAP_SYS_ADMIN on top of
-      # CAP_NET_ADMIN (CAP_BPF alone is not enough to load a sched_cls
-      # program on current kernels).
-      - SYS_ADMIN
+      # CAP_BPF loads the tc programs, CAP_PERFMON is what makes the verifier
+      # accept the packet pointer arithmetic they use. Both are dropped once
+      # the programs are attached (src/network/caps.rs), so the long-running
+      # process keeps no capability that can load into the kernel.
+      - BPF
+      - PERFMON
     devices:
       - /dev/ppp:/dev/ppp
     # HiNet hands out the IPv6 address for the PPP link itself via router

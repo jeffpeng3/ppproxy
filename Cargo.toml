@@ -15,6 +15,7 @@ anyhow = "1.0.104"
 serde = { version = "1.0", features = ["derive"] }
 poise = "0.6.2"
 aya = "0.16.0"
+libc = "0.2"
 serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "rustls_backend", "model"] }
 
 [profile.release]

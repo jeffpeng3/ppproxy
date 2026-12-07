@@ -1,4 +1,4 @@
-use log::{error, info};
+use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -11,20 +11,40 @@ mod proxy;
 
 use crate::core::config::AppConfig;
 use crate::core::logger;
+use crate::network::caps;
+use crate::network::ebpf;
 use crate::network::route::pin_eth0_ipv6_default;
 use crate::network::vxlan;
 use crate::pppoe::manager::PPPoEManager;
 use crate::proxy::server::ProxyServer;
 use anyhow::{Context, Result};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Load config first to get dry_run flag
     let config = AppConfig::load()?;
 
-    setup_nft().await?;
-
     logger::init();
+
+    // The tc programs need CAP_BPF and CAP_PERFMON to load, and the verifier
+    // only allows this kind of packet pointer arithmetic to perfmon-capable
+    // callers. Attach them while those capabilities are held, then shed them.
+    //
+    // This runs before the async runtime exists on purpose: capability sets
+    // are per thread, so dropping them on the main thread alone would leave
+    // every tokio worker still holding them.
+    if let Err(e) = ebpf::init("eth0", vxlan::port()) {
+        warn!("ebpf: vxlan nat fix unavailable: {e:?}");
+    }
+    if let Err(e) = caps::drop_loader_capabilities() {
+        warn!("could not drop the eBPF loader capabilities: {e:?}");
+    }
+
+    let runtime = tokio::runtime::Runtime::new().context("start the async runtime")?;
+    runtime.block_on(run(config))
+}
+
+async fn run(config: AppConfig) -> Result<()> {
+    setup_nft().await?;
 
     if let Err(e) = vxlan::init(config.session_count).await {
         error!("vxlan setup failed: {e:?}");

@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use log::{debug, info, warn};
 
-use crate::network::ebpf;
 use std::collections::BTreeSet;
 use std::env;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 /// One VXLAN device per PPPoE session.
@@ -13,6 +14,10 @@ use tokio::process::Command;
 /// `100 + i`.  Traffic is selected by `iif`, so the server never needs to
 /// know which client is talking to it.
 const DEV_PREFIX: &str = "vx";
+
+/// FDB entry MAC that makes the kernel replicate broadcast/multicast/unknown
+/// unicast to the listed remotes.
+const FLOOD_MAC: &str = "00:00:00:00:00:00";
 
 fn env_u32(key: &str, default: u32) -> u32 {
     env::var(key)
@@ -136,7 +141,7 @@ async fn fdb_snapshot(dev: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)>
             }
         }
         let Some(dst) = dst else { continue };
-        if mac == "00:00:00:00:00:00" {
+        if mac == FLOOD_MAC {
             flood.insert(dst.to_string());
         } else {
             unicast.insert(dst.to_string());
@@ -185,15 +190,101 @@ async fn sync_flood(dev: &str) {
 }
 
 /// Keep the flood entries in sync with what the clients teach us.
-fn spawn_flood_sync(sessions: u16) {
+///
+/// The kernel learns `inner MAC -> outer endpoint` from ingress and never adds
+/// those remotes to the flood list, so the mirroring has to happen in user
+/// space. Doing that on a timer means a new remote misses broadcast/multicast
+/// for up to one interval; subscribing to the FDB changes instead makes it
+/// immediate and costs nothing while idle.
+fn spawn_flood_monitor(sessions: u16) {
     tokio::spawn(async move {
         loop {
-            for index in 1..=sessions {
-                sync_flood(&format!("{DEV_PREFIX}{index}")).await;
+            // A netlink monitor only reports changes made after it subscribes,
+            // so seed from a dump. The same dump runs again if it dies.
+            seed_flood(sessions).await;
+            match follow_fdb(sessions).await {
+                Ok(()) => warn!("vxlan: fdb monitor ended, resyncing"),
+                Err(error) => warn!("vxlan: fdb monitor failed: {error}"),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
+}
+
+async fn seed_flood(sessions: u16) {
+    for index in 1..=sessions {
+        sync_flood(&format!("{DEV_PREFIX}{index}")).await;
+    }
+}
+
+/// `bridge monitor fdb` prints the same lines as `bridge fdb show`, with
+/// `Deleted ` in front of removals.
+async fn follow_fdb(sessions: u16) -> Result<()> {
+    let mut child = Command::new("bridge")
+        .args(["monitor", "fdb"])
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start bridge monitor fdb")?;
+    let stdout = child.stdout.take().context("bridge monitor stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_fdb_line(&line) {
+            // Our own flood entry; reacting to it would only echo.
+            Some((_, mac, _, _)) if mac == FLOOD_MAC => {}
+            Some((dev, _, _, _)) if is_session_dev(&dev, sessions) => {
+                // One dump plus diff per change: a handful of events per client
+                // lifetime, and it cannot drift the way incremental bookkeeping
+                // can.
+                sync_flood(&dev).await;
+            }
+            Some(_) => {}
+            None => {
+                // iproute2 prints something unparseable when the netlink
+                // receive buffer overflowed; rebuild from the real state.
+                warn!("vxlan: unexpected fdb monitor output: {line}");
+                seed_flood(sessions).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_fdb_line(line: &str) -> Option<(String, String, String, bool)> {
+    let mut tokens = line.split_whitespace();
+    let first = tokens.next()?;
+    let (deleted, mac) = if first == "Deleted" {
+        (true, tokens.next()?)
+    } else {
+        (false, first)
+    };
+
+    let mut dev = None;
+    let mut dst = None;
+    while let Some(token) = tokens.next() {
+        match token {
+            "dev" => dev = tokens.next(),
+            "dst" => dst = tokens.next(),
+            _ => {}
+        }
+    }
+
+    Some((dev?.to_string(), mac.to_string(), dst?.to_string(), deleted))
+}
+
+fn is_session_dev(name: &str, sessions: u16) -> bool {
+    name.strip_prefix(DEV_PREFIX)
+        .and_then(|index| index.parse::<u16>().ok())
+        .is_some_and(|index| index >= 1 && index <= sessions)
+}
+
+/// Outer UDP port shared by the vxlan devices, the client and the tc programs.
+pub fn port() -> u32 {
+    env_u32("VXLAN_PORT", 30720)
 }
 
 /// Create `vx1..vx{sessions}` and wire them to the per-session routing tables.
@@ -243,12 +334,7 @@ pub async fn init(sessions: u16) -> Result<()> {
         add_iif_rule(&dev, table, true).await;
     }
 
-    spawn_flood_sync(sessions);
-
-    // NAT'd clients need the outer udp ports fixed up; see ebpf/vxlan_nat.c.
-    if let Err(error) = ebpf::init("eth0", port) {
-        warn!("ebpf: vxlan nat fix unavailable: {error:?}");
-    }
+    spawn_flood_monitor(sessions);
 
     info!(
         "vxlan: {sessions} device(s) up (vni {vni_base}+1..{}, mtu {mtu}), egress ppp0..ppp{}",
