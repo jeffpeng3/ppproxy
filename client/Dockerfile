@@ -1,12 +1,10 @@
 FROM alpine:latest
 
+# iproute2 provides tc, used to pin the outer source port (see init.sh).
 RUN apk add --no-cache iproute2
-RUN apk add --no-cache iptables
 RUN apk add --no-cache tzdata
 RUN apk add --no-cache curl
 
-WORKDIR /bin
-COPY gost .
 WORKDIR /app
 COPY client/init.sh .
 

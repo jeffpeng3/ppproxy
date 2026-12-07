@@ -22,7 +22,6 @@ pub struct AppConfig {
     pub logger_level: String,
     pub discord_token: String,
     pub discord_guild_id: Option<u64>,
-    pub gateway: String,
 }
 
 impl AppConfig {
@@ -81,8 +80,6 @@ impl AppConfig {
         let health_check_target =
             env::var("HEALTH_CHECK_TARGET").unwrap_or_else(|_| "8.8.8.8".to_string());
 
-        let gateway = env::var("GATEWAY").context("GATEWAY not set")?;
-
         let ip_rotation = IpRotationConfig {
             rotation_time,
             wait_seconds,
@@ -100,7 +97,6 @@ impl AppConfig {
             logger_level,
             discord_token,
             discord_guild_id,
-            gateway,
         })
     }
 }

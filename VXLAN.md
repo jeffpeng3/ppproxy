@@ -1,0 +1,202 @@
+# VXLAN 資料面（取代 gost tun），支援 NAT 後的用戶端
+
+## 對應表
+
+| 用戶端 | server 裝置 | VNI | 內層 IPv4 | 內層 IPv6 | table | 出口 |
+|---|---|---|---|---|---|---|
+| `SERVICE_ID=1` | `vx1` | 101 | `10.99.1.0/24` | `fd99:101::/64` | 101 | `ppp0` |
+| `SERVICE_ID=2` | `vx2` | 102 | `10.99.2.0/24` | `fd99:102::/64` | 102 | `ppp1` |
+| … | … | … | … | … | … | … |
+| `SERVICE_ID=7` | `vx7` | 107 | `10.99.7.0/24` | `fd99:107::/64` | 107 | `ppp6` |
+
+- server 只看「封包從哪個 `vxN` 進來」：`ip rule iif vxN table 10N`，不需要知道用戶端是誰。
+- 用戶端只需要 `SERVER_IP` 與 `SERVICE_ID`；內層主機位址每次啟動隨機。
+- `vxN` 的 MAC 固定為 `02:00:00:00:00:0N`，server 容器重建後用戶端不必重新解析 gateway。
+- 同一個 `SERVICE_ID` 可以同時掛多個用戶端：內層 MAC 不同，各自獨立。
+
+## 封包長什麼樣
+
+```text
+outer Ethernet / IPv4         src = 用戶端 NAT 後位址, dst = SERVER_IP
+UDP                            sport = 30720（被固定）, dport = 30720
+VXLAN (8)                     VNI = 100 + SERVICE_ID
+inner Ethernet                src = 該用戶端 vx0 MAC, dst = server vxN MAC 或廣播
+inner IPv4 / IPv6
+```
+
+## 兩個地方要改寫外層 UDP 埠
+
+kernel 的 VXLAN 只會用「裝置設定的 dstport」送包，來源埠是每條 flow 亂數。
+在 NAT 後面這會雙向壞掉，所以要各補一刀：
+
+| 位置 | 問題 | 解法 | 需要的能力 |
+|---|---|---|---|
+| client | 來源埠亂數，回程被 NAT 送到沒人聽的埠 | `tc` `pedit` 把來源埠固定成 30720 | `NET_ADMIN` |
+| server | 目的埠固定 30720（NAT 的對外埠不是它）、來源埠亂數 | tc eBPF `rewrite` 依學到的對外埠改寫 | `NET_ADMIN` + `SYS_ADMIN` |
+
+server 端的 eBPF（`ebpf/vxlan_nat.c`，用 aya 載入）：
+
+- `learn`（tc ingress，eth0）：學 `內層來源 MAC -> 外層 IP:埠`，以及 `外層來源 IP -> 外層埠`。
+- `rewrite`（tc egress，eth0）：unicast 用內層目的 MAC 查表；廣播/多播用外層目的 IP 查表，
+  把 `dport` 改成學到的埠、`sport` 改成 30720。
+- checksum 不動：外層 skb 是 `CHECKSUM_PARTIAL`，stack 送出去時會把（已改過的）標頭一起算進去。
+
+client 端刻意不用 `nft` SNAT：source-nat 會讓 conntrack 把回程的目的埠反轉回原本的亂數埠，
+封包還是進不了 vxlan socket。`tc` 在 conntrack 之後才跑，沒有這個問題。
+
+## 用戶端網路需求
+
+**Docker 預設 bridge（NAT）就可以**，不需要 macvlan、不需要 publish 任何埠、
+不需要碰 host 的 sysctl 或路由。CGNAT 後面的家用網路也可以。
+
+- 唯一的條件是外層有 IPv4（VXLAN 走 IPv4 outer）。
+- client 容器需要 `NET_ADMIN`（建 vxlan、裝 tc filter）。
+- 同一個 Docker host 上多個 client 沒問題：各自的 NAT 映射由內層 MAC 區分。
+
+## Tailscale（或任何自帶 fwmark 的程式）
+
+tailscaled 會把自己送出的封包標上 `SO_MARK 0x80000`，平常它會在 root netns 自己裝
+policy rule 來避開自己的 tunnel；放進容器的 netns 後就沒有那條規則了。
+
+`client/init.sh` 因此建了 table 200 與 `fwmark 0x80000` 規則：
+
+| table 200 內容 | 走哪 |
+|---|---|
+| 外層網卡的 on-link 前綴（LAN，v4/v6） | `eth0`，LAN 線速 |
+| `SERVER_IP/32` | `eth0` |
+| `default` | `vx0` → ppproxy → PPPoE |
+
+所以：
+
+| 流量 | 走哪 |
+|---|---|
+| tailscaled → 同一個 LAN 的 peer | `eth0` 直連 |
+| tailscaled → 網際網路 / DERP / 控制面 | `vx0` → PPPoE |
+| app 的一般流量 | `vx0` → ppproxy |
+
+這同時解掉「exit node 搶走 main 的 default 後，tailscaled 自己繞圈」的問題：
+標記過的封包一律先查 table 200，不會進 `tailscale0`。
+
+Tailscale 跑在 host 上而不是容器內時不需要任何設定（ppproxy 不碰 host 路由）。
+`TAILSCALE_FWMARK`、`TAILSCALE_TABLE` 可覆寫。
+
+「自動建立 direct 連線」仍然是 Tailscale 自己的判斷（DERP 探測後升級直連）；
+這裡的規則只保證它選了 LAN 路徑時不會繞去 PPPoE，不會強迫它一定要直連。
+
+## 用戶端 compose 範例
+
+```yaml
+services:
+  ppproxy:
+    image: ghcr.io/jeffpeng3/ppproxy-client:latest
+    init: true
+    cap_add:
+      - NET_ADMIN
+    environment:
+      SERVER_IP: 172.16.0.2
+      SERVICE_ID: "3"
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv6.conf.all.forwarding=1
+    networks:
+      - default
+
+  app:
+    image: ...
+    network_mode: "service:ppproxy"
+    depends_on:
+      ppproxy:
+        condition: service_started
+        restart: true
+```
+
+app 容器照舊 `network_mode: service:ppproxy`。容器自己的 default route 會被換成 `vx0`，
+app 不用任何設定。`depends_on.restart: true` 讓 ppproxy 重建時 app 跟著重建
+（共用的 network namespace 會消失）。
+
+keepalive：client 每 5 秒（前一分鐘）／15 秒 ping 內層 gateway 的 v4 與 v6，
+用來刷新 NAT 映射與 server 的 neighbour。server 重啟後約 5–15 秒自行恢復。
+
+## server 環境變數
+
+| 變數 | 預設 | 說明 |
+|---|---|---|
+| `VXLAN_VNI` | `100` | VNI 基底，`SERVICE_ID=N` 用 `100+N` |
+| `VXLAN_PORT` | `30720` | 外層 UDP 埠，server 與所有 client 必須相同 |
+| `VXLAN_MTU` | `1400` | 內層 MTU（PPP 1492 − 50，留 42 給 PPPoE 與餘裕） |
+| `VXLAN_AGEING` | `86400` | FDB 老化秒數；`0` 會被 iproute2 忽略並落回 300 |
+| `VXLAN_EBPF_OBJ` | `/app/vxlan_nat.o` | eBPF 物件路徑（除錯用） |
+
+`GATEWAY` 已不需要。`PPPOE_*`、`IP_ROTATION_*`、`DISCORD_*`、`HEALTH_CHECK_*` 不變。
+
+## server 需要的能力
+
+```yaml
+cap_add:
+  - NET_ADMIN
+  - SYS_ADMIN    # 載入 sched_cls eBPF 用；CAP_BPF 在目前 kernel 上不夠
+```
+
+若 eBPF 載入失敗，daemon 只會 warn，VXLAN 對「不在 NAT 後」的用戶端仍然可用。
+
+## gost 保留的部分
+
+server 端 gost 仍在，只刪掉 `tun` service：
+
+- `8080` → eth0（server 自己）
+- `8081..8087` → `ppp0..ppp6`（SOCKS5 / HTTP）
+- `8881..8888`（tun）已移除
+- `GOST_LOG_LEVEL`、`PROXY_VERBOSE` 照舊
+
+VXLAN 與 SOCKS 共用同一組 ppp 出口。
+
+## 本機驗證（`/home/jeff/ppproxy-sim2`，7 條假 WAN）
+
+| 項目 | 結果 |
+|---|---|
+| 7 × `SERVICE_ID` 各自 IPv4 / IPv6 | 全通 |
+| 跨出口（N → M） | v4 / v6 全部 blocked |
+| 私有網段（10/8、172.16/12、192.168/16） | blocked |
+| MSS clamp | 用戶端 SYN 進 ppp0 時 `mss 1360` |
+| 單流吞吐 | v4 17–18 Gbps、v6 17 Gbps |
+| 用戶端在 Docker bridge（NAT + MASQUERADE）後面 | v4 / v6 全通 |
+| 同一 NAT 後兩個用戶端（不同 `SERVICE_ID`） | 全通，各自走對 ppp |
+| 同一 NAT 後兩個用戶端（同 `SERVICE_ID`） | 全通，server FDB 兩組 MAC |
+| server 重建 | 非 NAT 5 秒、NAT 5 秒恢復 |
+| `nft -f` 重跑 | maxseg 1 條、masquerade 2 條（ip/ip6） |
+| client 重跑 `init.sh` | tc filter 1 條、位址不重複 |
+| `ip rule` 重啟後 | v4 7 條、v6 7 條 |
+| Tailscale bypass | 標記流量：LAN 前綴走 eth0、其余走 vx0（v4 / v6 都驗過） |
+| client 重跑 `init.sh` | 規則不重複 |
+
+## 上線
+
+1. 等 CI 產生新的 server 與 client image（server 會編 `ebpf/`，需要 `clang`）。
+2. server：`docker compose pull && docker compose up -d`。
+3. 檢查：
+   ```sh
+   docker logs <server> | grep ebpf          # learn / rewrite attached
+   docker exec <server> ip -br link | grep vx
+   docker exec <server> ip rule show | grep iif
+   docker exec <server> tc filter show dev eth0 ingress
+   docker exec <server> tc filter show dev eth0 egress
+   ```
+4. 用戶端：`pull && up -d --force-recreate`，確認 log 有 `Outer iface` 與 `WAN` 不出現。
+5. 驗證：不同 `SERVICE_ID` 的容器看到不同對外 IP；`curl --socks5-hostname <server>:808N` 仍可用。
+
+## 回滾
+
+新舊版不相容：舊用戶端打 `888N`（gost tun），新 server 沒有；新用戶端打 UDP/30720，
+舊 server 沒有 VXLAN。所以 server 與所有用戶端要一起換。
+
+回滾就是兩邊都回到舊 image digest，用戶端網路設定改回原本的即可。
+
+## 已知限制
+
+- 外層只支援 IPv4（server 對內只有一個 IPv4；client 的 pedit 只比對 `protocol ip`）。
+- client 端需要 kernel 支援 `act_pedit`（一般發行版都有，缺少時 log 會警告）。
+- 同一個外層 IP 後面有多個用戶端時，server 主動發出的廣播/NDP 只會送到「最後學到的埠」；
+  回程 unicast 不受影響，而且 client 的 keepalive 會持續刷新 neighbour，所以會自行恢復。
+- 同一個內層 MAC 在不同用戶端不會撞（kernel 隨機產生），但如果用戶端手動指定固定 MAC，
+  server 的 `mac -> port` 對應會互蓋。
+- 沒有認證：知道 `SERVER_IP` 與 `SERVICE_ID` 就能用該出口，跟原本的 gost 一樣。

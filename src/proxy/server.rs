@@ -101,33 +101,6 @@ fn proxy_service(index: u16, interface: &str) -> Service {
     }
 }
 
-fn tun_service(index: u16, interface: &str) -> Service {
-    let mut handler_metadata = HashMap::new();
-    handler_metadata.insert("bufferSize".to_string(), serde_json::json!(65535));
-
-    let mut listener_metadata = HashMap::new();
-    listener_metadata.insert("name".to_string(), interface.to_string());
-    listener_metadata.insert(
-        "net".to_string(),
-        format!("192.168.{}.1/24,fd00:{}::1/64", 100 + index, 100 + index),
-    );
-
-    Service {
-        name: format!("if{}-tun", index),
-        addr: format!(":{}", 8880 + index),
-        bypass: Some("local-bypass".to_string()),
-        handler: Handler {
-            handler_type: "tun".to_string(),
-            metadata: Some(handler_metadata),
-        },
-        listener: Listener {
-            listener_type: "tun".to_string(),
-            metadata: Some(listener_metadata),
-        },
-        metadata: None,
-    }
-}
-
 impl ProxyServer {
     pub fn new(session_count: u16, logger_level: String) -> Arc<Mutex<Self>> {
         let bypass = Bypass {
@@ -145,11 +118,9 @@ impl ProxyServer {
         let mut services = Vec::new();
 
         services.push(proxy_service(0, "eth0"));
-        services.push(tun_service(0, "tun0"));
 
         for i in 0..session_count {
             services.push(proxy_service(i + 1, &format!("ppp{}", i)));
-            services.push(tun_service(i + 1, &format!("tun{}", i + 1)));
         }
 
         let config = GostConfig {

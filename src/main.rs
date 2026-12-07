@@ -11,7 +11,8 @@ mod proxy;
 
 use crate::core::config::AppConfig;
 use crate::core::logger;
-use crate::network::route::{init_route, pin_eth0_ipv6_default};
+use crate::network::route::pin_eth0_ipv6_default;
+use crate::network::vxlan;
 use crate::pppoe::manager::PPPoEManager;
 use crate::proxy::server::ProxyServer;
 use anyhow::{Context, Result};
@@ -25,9 +26,9 @@ async fn main() -> Result<()> {
 
     logger::init();
 
-    let _ = init_route(&config.gateway)
-        .await
-        .map_err(|x| error!("{x:?}"));
+    if let Err(e) = vxlan::init(config.session_count).await {
+        error!("vxlan setup failed: {e:?}");
+    }
 
     tokio::spawn(pin_eth0_ipv6_default());
 
