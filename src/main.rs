@@ -13,7 +13,7 @@ use crate::core::config::AppConfig;
 use crate::core::logger;
 use crate::network::caps;
 use crate::network::ebpf;
-use crate::network::route::pin_eth0_ipv6_default;
+use crate::network::route::pin_eth0_defaults;
 use crate::network::vxlan;
 use crate::pppoe::manager::PPPoEManager;
 use crate::proxy::server::ProxyServer;
@@ -50,13 +50,20 @@ async fn run(config: AppConfig) -> Result<()> {
         error!("vxlan setup failed: {e:?}");
     }
 
-    tokio::spawn(pin_eth0_ipv6_default());
+    tokio::spawn(pin_eth0_defaults());
 
     let (event_tx, event_rx) = mpsc::channel(100);
 
     let pppoe_manager = PPPoEManager::new(config.ip_rotation.clone());
     pppoe_manager.set_event_receiver(event_rx).await;
     PPPoEManager::start_stats_task(Arc::clone(&pppoe_manager)).await;
+
+    // The event loop has to be draining events before the clients start:
+    // startup brings one session up at a time and waits for its address.
+    let pppoe_manager_clone = Arc::clone(&pppoe_manager);
+    tokio::spawn(async move {
+        pppoe_manager_clone.run_event_loop().await;
+    });
 
     pppoe_manager
         .start_clients(
@@ -66,11 +73,6 @@ async fn run(config: AppConfig) -> Result<()> {
             event_tx,
         )
         .await;
-
-    let pppoe_manager_clone = Arc::clone(&pppoe_manager);
-    tokio::spawn(async move {
-        pppoe_manager_clone.run_event_loop().await;
-    });
 
     let pppoe_manager_clone = Arc::clone(&pppoe_manager);
     tokio::spawn(async move {

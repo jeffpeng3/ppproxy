@@ -1,17 +1,20 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use sysinfo::Networks;
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{self, Duration};
 
 use crate::core::config::{IpRotationConfig, time_string_to_sec};
 use crate::pppoe::client::PPPoEClient;
+
+/// Longest a single session may hold up the next one during startup.
+const STARTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionInfo {
@@ -55,6 +58,8 @@ pub struct PPPoEManager {
     stats_task: Mutex<Option<JoinHandle<()>>>,
     health_check_task: Mutex<Option<JoinHandle<()>>>,
     event_receiver: Mutex<Option<mpsc::Receiver<PpmsEvent>>>,
+    /// Signalled whenever a session's address state changes.
+    connect_notify: Arc<Notify>,
 }
 
 impl PPPoEManager {
@@ -68,6 +73,7 @@ impl PPPoEManager {
             stats_task: Mutex::new(None),
             health_check_task: Mutex::new(None),
             event_receiver: Mutex::new(None),
+            connect_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -75,6 +81,12 @@ impl PPPoEManager {
         *self.event_receiver.lock().await = Some(receiver);
     }
 
+    /// Bring the sessions up one at a time.
+    ///
+    /// Seven PADI/PADR in the same second make the BRAS reject most of them, so
+    /// each session is given a chance to get an address before the next one
+    /// starts, plus a one second gap. A session that does not come up within
+    /// [`STARTUP_CONNECT_TIMEOUT`] does not block the rest forever.
     pub async fn start_clients(
         &self,
         username: String,
@@ -82,7 +94,6 @@ impl PPPoEManager {
         count: u16,
         event_sender: mpsc::Sender<PpmsEvent>,
     ) {
-        let mut controls = self.client_controls.lock().await;
         for i in 0..count {
             let interface = format!("ppp{}", i);
             let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -96,7 +107,51 @@ impl PPPoEManager {
             );
 
             tokio::spawn(client.run());
-            controls.insert(interface, cmd_tx);
+            self.client_controls
+                .lock()
+                .await
+                .insert(interface.clone(), cmd_tx);
+
+            if i + 1 == count {
+                break;
+            }
+
+            if self.wait_connected(&interface, STARTUP_CONNECT_TIMEOUT).await {
+                info!("{interface}: up, starting the next session in 1s");
+            } else {
+                warn!(
+                    "{interface}: no address after {}s, starting the next session anyway",
+                    STARTUP_CONNECT_TIMEOUT.as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn is_connected(&self, interface: &str) -> bool {
+        self.data
+            .lock()
+            .await
+            .get(interface)
+            .is_some_and(|info| info.local_ip.is_some())
+    }
+
+    async fn wait_connected(&self, interface: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.connect_notify.notified();
+            tokio::pin!(notified);
+            // Register before checking, otherwise an update in between is lost.
+            notified.as_mut().enable();
+            if self.is_connected(interface).await {
+                return true;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    return self.is_connected(interface).await;
+                }
+            }
         }
     }
 
@@ -240,29 +295,32 @@ impl PPPoEManager {
         local_ip: Option<String>,
         connected_at: Option<DateTime<Utc>>,
     ) {
-        let mut data = self.data.lock().await;
-        let info = data
-            .entry(interface.to_string())
-            .or_insert(ConnectionInfo::default());
-
         if let Some(ip) = local_ip.clone() {
             info!("{}: {}", interface, ip);
-        }
-        // Robust interface index parsing
-        let idx: u32 = interface.trim_start_matches("ppp").parse().unwrap_or(0);
+            // Robust interface index parsing
+            let idx: u32 = interface.trim_start_matches("ppp").parse().unwrap_or(0);
 
-        if let Err(e) = self.add_default_route(interface, 101 + idx).await {
-            error!("Failed to add default route for {}: {}", interface, e);
+            if let Err(e) = self.add_default_route(interface, 101 + idx).await {
+                error!("Failed to add default route for {}: {}", interface, e);
+            }
         }
-        info.local_ip = local_ip;
-        info.connected_at = connected_at;
+
+        {
+            let mut data = self.data.lock().await;
+            let info = data
+                .entry(interface.to_string())
+                .or_insert(ConnectionInfo::default());
+            info.local_ip = local_ip;
+            info.connected_at = connected_at;
+        }
+        self.connect_notify.notify_waiters();
     }
 
     pub async fn add_default_route(&self, interface: &str, table_id: u32) -> Result<()> {
         Command::new("ip")
             .args([
                 "route",
-                "add",
+                "replace",
                 "default",
                 "dev",
                 interface,
@@ -280,7 +338,7 @@ impl PPPoEManager {
             .args([
                 "-6",
                 "route",
-                "add",
+                "replace",
                 "default",
                 "dev",
                 interface,

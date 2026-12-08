@@ -1,5 +1,5 @@
 use chrono::Utc;
-use log::{error, info};
+use log::{debug, error, info};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -117,6 +117,13 @@ impl PPPoEClient {
             "pppoe",
             "noauth",
             "nodetach",
+            // Keep pppd out of the main routing table. It replaces the
+            // container's default route when it comes up and restores whatever
+            // it saved when the link drops, so with several sessions the main
+            // default flaps between ppp links. DNS and the Discord bot belong
+            // on the macvlan interface; the sessions are reached through
+            // tables 101..107 instead.
+            "nodefaultroute",
             "+ipv6",
             "ifname",
             &self.interface,
@@ -134,10 +141,27 @@ impl PPPoEClient {
         {
             Ok(mut child) => {
                 let stdout = child.stdout.take().unwrap();
+                let stderr = child.stderr.take();
                 self.pppd = Some(child);
 
                 let interface = self.interface.clone();
                 let event_sender = self.event_sender.clone();
+
+                // pppd and rp-pppoe write why they gave up to stderr. Without a
+                // reader the pipe eventually fills and pppd blocks, and the log
+                // only shows the exit code.
+                if let Some(stderr) = stderr {
+                    let interface = interface.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stderr).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let line = line.trim();
+                            if !line.is_empty() {
+                                debug!("{}: {}", interface, line);
+                            }
+                        }
+                    });
+                }
 
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stdout);

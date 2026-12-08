@@ -44,6 +44,19 @@ inner Ethernet                src = 該用戶端 vx0 MAC, dst = server vxN MAC �
 inner IPv4 / IPv6
 ```
 
+## server 自己的流量與 PPPoE 啟動順序
+
+container 自己的對外流量（DNS、Discord bot）走 macvlan 的 eth0，不走 PPPoE：
+
+- pppd 帶 `nodefaultroute`，不會動 main table 的 default。每條 session 的 default 只寫進
+  table `101..107`，那是給 `iif vx*` 的轉發用的。
+- `pin_eth0_defaults` 每 30 秒把 main default 釘回 eth0 的 gateway，並且只刪除 ppp 上的
+  IPv6 RA default（`proto ra`）。IPv4 由 `replace` 加 `nodefaultroute` 處理，不會誤刪
+  剛好叫 `pppN` 的其他介面。
+
+啟動是一條一條來：上一條拿到 IP 之後隔 1 秒才啟動下一條，避免 7 個 PADI 同時打到 BRAS
+被退。單一條最多等 20 秒，等不到就 warn 並照樣啟動下一條，不會卡住整個開機。
+
 ## 兩個地方要改寫外層 UDP 埠
 
 kernel 的 VXLAN 只會用「裝置設定的 dstport」送包，來源埠是每條 flow 亂數。
