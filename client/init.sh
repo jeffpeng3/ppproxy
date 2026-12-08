@@ -157,6 +157,29 @@ ip -6 route flush table "$TS_TABLE" 2>/dev/null || true
 for prefix in $(ip -4 route show dev "$OUT_DEV" scope link | awk '{print $1}'); do
   ip route replace "$prefix" dev "$OUT_DEV" table "$TS_TABLE"
 done
+# Networks that sit behind the outer gateway. A container on a Docker bridge
+# only has the bridge prefix on-link; the real LAN is one hop further. Without
+# these routes a tailscaled packet to a LAN peer goes out the tunnel, where the
+# server drops it as a private destination, and Tailscale falls back to DERP.
+LAN_CIDRS="${LAN_CIDRS-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+LAN_CIDRS6="${LAN_CIDRS6-}"
+OUT_GW6="$(ip -6 route show default dev "$OUT_DEV" 2>/dev/null |
+  awk '{for (i = 1; i <= NF; i++) if ($i == "via") print $(i + 1)}' | head -n 1)"
+
+for prefix in $(printf '%s' "$LAN_CIDRS" | tr ',' ' '); do
+  if [ -n "$OUT_GW" ]; then
+    ip route replace "$prefix" via "$OUT_GW" dev "$OUT_DEV" table "$TS_TABLE"
+  else
+    ip route replace "$prefix" dev "$OUT_DEV" table "$TS_TABLE"
+  fi
+done
+for prefix in $(printf '%s' "$LAN_CIDRS6" | tr ',' ' '); do
+  if [ -n "$OUT_GW6" ]; then
+    ip -6 route replace "$prefix" via "$OUT_GW6" dev "$OUT_DEV" table "$TS_TABLE"
+  else
+    ip -6 route replace "$prefix" dev "$OUT_DEV" table "$TS_TABLE"
+  fi
+done
 if [ -n "$OUT_GW" ]; then
   ip route replace "$SERVER_IP/32" via "$OUT_GW" dev "$OUT_DEV" table "$TS_TABLE"
 else

@@ -113,7 +113,8 @@ policy rule 來避開自己的 tunnel；放進容器的 netns 後就沒有那條
 
 | table 200 內容 | 走哪 |
 |---|---|
-| 外層網卡的 on-link 前綴（LAN，v4/v6） | `eth0`，LAN 線速 |
+| 外層網卡的 on-link 前綴（v4/v6） | `eth0` |
+| `LAN_CIDRS` / `LAN_CIDRS6`（真正的 LAN，經由 `OUT_GW`） | `eth0`，LAN 線速 |
 | `SERVER_IP/32` | `eth0` |
 | `default` | `vx0` → ppproxy → PPPoE |
 
@@ -124,6 +125,11 @@ policy rule 來避開自己的 tunnel；放進容器的 netns 後就沒有那條
 | tailscaled → 同一個 LAN 的 peer | `eth0` 直連 |
 | tailscaled → 網際網路 / DERP / 控制面 | `vx0` → PPPoE |
 | app 的一般流量 | `vx0` → ppproxy |
+
+`LAN_CIDRS` 是必要的：client 容器在 Docker bridge 上，on-link 只有 bridge 網段，
+真正的 LAN 在 gateway 再過去一跳。如果沒有這幾條，tailscaled 送到 LAN peer 的封包會走
+`vx0`，被 server 的「vx* → 私有網段」規則丟掉，Tailscale 就退到 DERP，速度只剩 100 Mbps
+左右。
 
 這同時解掉「exit node 搶走 main 的 default 後，tailscaled 自己繞圈」的問題：
 標記過的封包一律先查 table 200，不會進 `tailscale0`。
@@ -149,6 +155,8 @@ services:
       # VXLAN_PORT: "30720"   # server 改過才要寫
       # VXLAN_MTU: "1400"
       # CLIENT_DNS: "1.1.1.1,8.8.8.8"
+      # LAN_CIDRS: "10.1.4.0/24"     # 預設 10/8,172.16/12,192.168/16
+      # LAN_CIDRS6: "2001:b011:..."  # 有 IPv6 的 Tailscale peer 才需要
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv6.conf.all.forwarding=1
