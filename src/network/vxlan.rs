@@ -255,7 +255,7 @@ async fn follow_fdb(sessions: u16) -> Result<()> {
     Ok(())
 }
 
-fn parse_fdb_line(line: &str) -> Option<(String, String, String, bool)> {
+fn parse_fdb_line(line: &str) -> Option<(String, String, Option<String>, bool)> {
     let mut tokens = line.split_whitespace();
     let first = tokens.next()?;
     let (deleted, mac) = if first == "Deleted" {
@@ -274,7 +274,15 @@ fn parse_fdb_line(line: &str) -> Option<(String, String, String, bool)> {
         }
     }
 
-    Some((dev?.to_string(), mac.to_string(), dst?.to_string(), deleted))
+    // A local/self entry (`00:00:00:00:00:00 dev vx1 self permanent`) has no
+    // remote, so `dst` is optional. Treating it as garbage triggered a full
+    // resync every time the kernel touched the device's own FDB entry.
+    Some((
+        dev?.to_string(),
+        mac.to_string(),
+        dst.map(str::to_string),
+        deleted,
+    ))
 }
 
 fn is_session_dev(name: &str, sessions: u16) -> bool {
@@ -354,4 +362,49 @@ pub async fn init(sessions: u16) -> Result<()> {
         sessions.saturating_sub(1)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_learned_remote() {
+        let (dev, mac, dst, deleted) =
+            parse_fdb_line("aa:bb:cc:dd:ee:ff dev vx3 dst 10.1.4.30 self").unwrap();
+        assert_eq!(dev, "vx3");
+        assert_eq!(mac, "aa:bb:cc:dd:ee:ff");
+        assert_eq!(dst.as_deref(), Some("10.1.4.30"));
+        assert!(!deleted);
+    }
+
+    #[test]
+    fn parses_a_deletion() {
+        let (dev, _, dst, deleted) = parse_fdb_line(
+            "Deleted 00:00:00:00:00:00 dev vx7 dst 10.1.4.30 self permanent",
+        )
+        .unwrap();
+        assert_eq!(dev, "vx7");
+        assert_eq!(dst.as_deref(), Some("10.1.4.30"));
+        assert!(deleted);
+    }
+
+    #[test]
+    fn local_entry_without_dst_is_still_a_line() {
+        let (dev, mac, dst, deleted) =
+            parse_fdb_line("00:00:00:00:00:00 dev vx1 self permanent").unwrap();
+        assert_eq!(dev, "vx1");
+        assert_eq!(mac, FLOOD_MAC);
+        assert!(dst.is_none());
+        assert!(!deleted);
+    }
+
+    #[test]
+    fn recognises_session_devices() {
+        assert!(is_session_dev("vx1", 7));
+        assert!(is_session_dev("vx7", 7));
+        assert!(!is_session_dev("vx8", 7));
+        assert!(!is_session_dev("ppp0", 7));
+        assert!(!is_session_dev("eth0", 7));
+    }
 }
