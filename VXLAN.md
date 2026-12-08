@@ -142,15 +142,36 @@ services:
     image: ghcr.io/jeffpeng3/ppproxy-client:latest
     init: true
     cap_add:
-      - NET_ADMIN
+      - NET_ADMIN          # 建 vx0、裝 tc pedit
     environment:
-      SERVER_IP: 172.16.0.2
-      SERVICE_ID: "3"
+      SERVER_IP: 10.1.4.232
+      SERVICE_ID: "3"      # 1..N，對應 server 的 ppp{N-1}
+      # VXLAN_PORT: "30720"   # server 改過才要寫
+      # VXLAN_MTU: "1400"
+      # CLIENT_DNS: "1.1.1.1,8.8.8.8"
     sysctls:
       - net.ipv4.ip_forward=1
       - net.ipv6.conf.all.forwarding=1
-    networks:
-      - default
+    restart: unless-stopped
+
+  tailscale:
+    image: tailscale/tailscale:latest
+    network_mode: "service:ppproxy"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"     # 一定要有 tailscale0，不能用 userspace 模式
+      TS_HOSTNAME: my-client
+    volumes:
+      - ts-state:/var/lib/tailscale
+    depends_on:
+      ppproxy:
+        condition: service_started
+        restart: true
 
   app:
     image: ...
@@ -159,13 +180,39 @@ services:
       ppproxy:
         condition: service_started
         restart: true
+
+volumes:
+  ts-state:
 ```
 
-app 容器照舊 `network_mode: service:ppproxy`。容器自己的 default route 會被換成 `vx0`，
-app 不用任何設定。`depends_on.restart: true` 讓 ppproxy 重建時 app 跟著重建
-（共用的 network namespace 會消失）。
+不要 `network_mode: host`、不要 `ports`、不要 macvlan：預設 bridge 的 NAT 就是支援的情境。
 
-keepalive：client 每 5 秒（前一分鐘）／15 秒 ping 內層 gateway 的 v4 與 v6，
+### DNS 不用在 app 設定
+
+`network_mode: "service:ppproxy"` 的容器會**共用 ppproxy 的 `/etc/resolv.conf`**，所以
+`init.sh` 寫入的公眾 DNS 直接生效。反過來說也不能在這種 service 上寫 `dns:`：
+
+```text
+conflicting options: dns and the network mode
+```
+
+### Tailscale
+
+- `TS_USERSPACE: "false"` + `/dev/net/tun` 才會建 `tailscale0`，LAN 直連才有意義。
+- `init.sh` 已經裝好 `fwmark 0x80000 → table 200`（pref 80），優先於 tailscaled 自己裝的
+  5210+ 規則。table 200 的內容是「eth0 的 on-link 前綴走 eth0、其餘走 vx0」。
+- 所以同一個 LAN 的 peer 走線速，網際網路與 DERP 走 PPPoE。
+- 不要同時開 exit node：那會變成 app → tailscale0 → tailscaled → vx0 → PPPoE，
+  繞一圈只會更慢。
+
+### 其他注意
+
+- app 用 `network_mode: service:ppproxy` 共用 netns，不需要任何路由設定；
+  `depends_on.restart: true` 讓 ppproxy 重建時 app 跟著重建。
+- 要對外開 port 的話寫在 `ppproxy` 這個 service 上，app 會共用同一個 netns。
+- 容器自己的 default route 會換成 `vx0`，`ip route get 8.8.8.8` 應該看到 `dev vx0`。
+
+keepalive：client 前一分鐘每 5 秒、之後每 15 秒 ping 內層 gateway 的 v4 與 v6，
 用來刷新 NAT 映射與 server 的 neighbour。server 重啟後約 5–15 秒自行恢復。
 
 ## server 環境變數
