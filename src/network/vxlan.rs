@@ -92,6 +92,7 @@ async fn ip(args: &[&str]) -> Result<()> {
 async fn add_iif_rule(dev: &str, table: u32, ipv6: bool) {
     let table = table.to_string();
     let prio = table.clone();
+    let family = if ipv6 { "ipv6" } else { "ipv4" };
     let mut args: Vec<&str> = Vec::new();
     if ipv6 {
         args.push("-6");
@@ -100,17 +101,17 @@ async fn add_iif_rule(dev: &str, table: u32, ipv6: bool) {
 
     match Command::new("ip").args(&args).output().await {
         Ok(output) if output.status.success() => {
-            info!("vxlan: policy rule iif {dev} -> table {table}");
+            info!("vxlan: policy rule iif {dev} -> table {table} ({family})");
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.contains("File exists") {
-                debug!("vxlan: rule iif {dev} table {table} already present");
+                debug!("vxlan: rule iif {dev} table {table} ({family}) already present");
             } else {
-                warn!("vxlan: rule iif {dev} table {table}: {}", stderr.trim());
+                warn!("vxlan: rule iif {dev} table {table} ({family}): {}", stderr.trim());
             }
         }
-        Err(error) => warn!("vxlan: rule iif {dev} table {table} failed: {error}"),
+        Err(error) => warn!("vxlan: rule iif {dev} table {table} ({family}) failed: {error}"),
     }
 }
 
@@ -328,6 +329,17 @@ pub async fn init(sessions: u16) -> Result<()> {
         ip(&["addr", "replace", &addr4, "dev", &dev]).await?;
         ip(&["-6", "addr", "replace", &addr6, "dev", &dev, "nodad"]).await?;
         ip(&["link", "set", &dev, "mtu", &mtu, "up"]).await?;
+
+        // VXLAN leaves the inner TCP/UDP checksum to the NIC. When the egress
+        // path cannot finish it, forwarded TCP and UDP arrive with a broken
+        // checksum and vanish, while ICMP still works. Compute it in software.
+        if let Err(error) = Command::new("ethtool")
+            .args(["-K", &dev, "tx-checksum-ip-generic", "off"])
+            .output()
+            .await
+        {
+            debug!("vxlan: could not disable the tx checksum offload on {dev}: {error}");
+        }
 
         let table = 100 + u32::from(index);
         add_iif_rule(&dev, table, false).await;

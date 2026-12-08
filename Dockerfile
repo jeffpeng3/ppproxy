@@ -36,6 +36,7 @@ RUN apk add --no-cache ppp-pppoe
 RUN apk add --no-cache nftables
 RUN apk add --no-cache tzdata
 RUN apk add --no-cache iproute2
+RUN apk add --no-cache ethtool
 RUN apk add --no-cache curl iputils-ping
 
 WORKDIR /app

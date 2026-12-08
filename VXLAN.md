@@ -57,6 +57,24 @@ container 自己的對外流量（DNS、Discord bot）走 macvlan 的 eth0，不
 啟動是一條一條來：上一條拿到 IP 之後隔 1 秒才啟動下一條，避免 7 個 PADI 同時打到 BRAS
 被退。單一條最多等 20 秒，等不到就 warn 並照樣啟動下一條，不會卡住整個開機。
 
+## 內層 checksum 要在軟體算完
+
+vxlan 會把內層 TCP/UDP 的 checksum 留給網卡（`CHECKSUM_PARTIAL`）。當路徑是
+veth -> docker bridge -> 實體網卡，而那一跳沒有能力把「內層」checksum 補完時，結果是：
+
+| 協定 | 現象 |
+|---|---|
+| ICMP | 正常（checksum 一律在軟體算） |
+| TCP / UDP | 封包出得去，回程永遠不來；ping 會通，curl / DNS 全掛 |
+
+client 的 `vx0` 與 server 的 `vx1..vxN` 建立後都會執行
+`ethtool -K vxN tx-checksum-ip-generic off`，讓核心在封裝前就把內層 checksum 算好。
+這不會關掉 TSO/GSO。
+
+用戶端容器另外會把 `/etc/resolv.conf` 改寫成公眾 DNS（預設 `1.1.1.1,8.8.8.8`）：
+tunnel 會擋私有目的地位址，所以 LAN 的 DNS 從容器裡是到不了的。`CLIENT_DNS=`
+（空字串）可以保持 Docker 原本的設定。
+
 ## 兩個地方要改寫外層 UDP 埠
 
 kernel 的 VXLAN 只會用「裝置設定的 dstport」送包，來源埠是每條 flow 亂數。

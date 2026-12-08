@@ -86,6 +86,28 @@ fi
 
 ip link set vx0 mtu "$MTU" up
 
+# VXLAN leaves the inner TCP/UDP checksum to the NIC. On a path that cannot
+# finish it (veth -> bridge -> physical NIC) every TCP connection and UDP
+# flow dies without a reply, while ICMP keeps working because its checksum is
+# always computed in software. Compute the inner checksum in software here.
+ethtool -K vx0 tx-checksum-ip-generic off >/dev/null 2>&1 ||
+  ethtool -K vx0 tx off >/dev/null 2>&1 ||
+  echo "WARNING: could not disable the vxlan tx checksum offload"
+
+# The tunnel drops private destinations, so a LAN resolver is unreachable from
+# inside the client. Point the container at public resolvers instead; set
+# CLIENT_DNS to an empty value to keep whatever Docker configured.
+CLIENT_DNS="${CLIENT_DNS-1.1.1.1,8.8.8.8}"
+if [ -n "$CLIENT_DNS" ]; then
+  {
+    echo "# written by ppproxy client: LAN resolvers are not reachable through the tunnel"
+    for server in $(printf '%s' "$CLIENT_DNS" | tr ',' ' '); do
+      echo "nameserver $server"
+    done
+    echo "options ndots:1"
+  } > /etc/resolv.conf
+fi
+
 echo "========== Client Config =========="
 echo "Server IP      : $SERVER_IP"
 echo "Service ID     : $SERVICE_ID"

@@ -25,6 +25,12 @@ fn main() -> Result<()> {
 
     logger::init();
 
+    // Docker points resolv.conf at 127.0.0.11, which never answers inside a
+    // macvlan sandbox. Fix it before anything tries to resolve a name.
+    if let Err(e) = crate::core::dns::ensure_usable_resolver() {
+        warn!("could not repair /etc/resolv.conf: {e:?}");
+    }
+
     // The tc programs need CAP_BPF and CAP_PERFMON to load, and the verifier
     // only allows this kind of packet pointer arithmetic to perfmon-capable
     // callers. Attach them while those capabilities are held, then shed them.

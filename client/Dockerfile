@@ -2,6 +2,8 @@ FROM alpine:latest
 
 # iproute2 provides tc, used to pin the outer source port (see init.sh).
 RUN apk add --no-cache iproute2
+# ethtool disables the vxlan tx checksum offload (see init.sh).
+RUN apk add --no-cache ethtool
 RUN apk add --no-cache tzdata
 RUN apk add --no-cache curl
 
