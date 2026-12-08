@@ -276,7 +276,7 @@ VXLAN 與 SOCKS 共用同一組 ppp 出口。
 | 7 × `SERVICE_ID` 各自 IPv4 / IPv6 | 全通 |
 | 跨出口（N → M） | v4 / v6 全部 blocked |
 | 私有網段（10/8、172.16/12、192.168/16） | blocked |
-| MSS clamp | 用戶端 SYN 進 ppp0 時 `mss 1360` |
+| MSS clamp | 用戶端 SYN 進 ppp0 時 `mss 1360`；用戶端自己更小的 MSS（例如 exit node 的 1240）不會被放大 |
 | 單流吞吐 | v4 17–18 Gbps、v6 17 Gbps |
 | 用戶端在 Docker bridge（NAT + MASQUERADE）後面 | v4 / v6 全通 |
 | 同一 NAT 後兩個用戶端（不同 `SERVICE_ID`） | 全通，各自走對 ppp |
