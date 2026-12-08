@@ -158,13 +158,19 @@ impl PPPoEManager {
     pub async fn start_stats_task(manager: Arc<Self>) {
         let data = Arc::clone(&manager.data);
         let task = tokio::spawn(async move {
-            let mut networks = Networks::new();
+            let mut networks = match Networks::new() {
+                Ok(networks) => networks,
+                Err(error) => {
+                    error!("Failed to initialise network statistics: {error}");
+                    return;
+                }
+            };
             loop {
                 tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
                 networks.refresh(true);
                 let mut data_lock = data.lock().await;
                 for (interface, info) in data_lock.iter_mut() {
-                    if let Some(net) = networks.get(interface) {
+                    if let Some(net) = networks.get(std::ffi::OsStr::new(interface)) {
                         info.send_rate_bps = net.transmitted() * 8;
                         info.receive_rate_bps = net.received() * 8;
                         info.bytes_received = net.total_received();
