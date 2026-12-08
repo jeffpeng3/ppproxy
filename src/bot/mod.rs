@@ -10,15 +10,20 @@ pub struct Data {
 pub type Context<'a> = poise::Context<'a, Data, Error>;
 
 /// Autocomplete function for interface names
-async fn autocomplete_interface<'a>(ctx: Context<'a>, partial: &'a str) -> Vec<String> {
+async fn autocomplete_interface<'a>(
+    ctx: Context<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse {
     let manager = &ctx.data().manager;
     let stats = manager.get_all_stats().await;
 
-    stats
+    let choices = stats
         .keys()
         .filter(|name| name.starts_with(partial))
-        .map(|s| s.to_string())
-        .collect()
+        .map(|name| serenity::AutocompleteChoice::from(name.as_str()))
+        .collect();
+
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
 /// Get the status of all PPPoE interfaces
