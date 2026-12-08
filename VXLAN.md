@@ -71,6 +71,16 @@ client 的 `vx0` 與 server 的 `vx1..vxN` 建立後都會執行
 `ethtool -K vxN tx-checksum-ip-generic off`，讓核心在封裝前就把內層 checksum 算好。
 這不會關掉 TSO/GSO。
 
+如果同一台機器還要當 Tailscale exit node，`vx0` 會再多一行：
+
+```sh
+ethtool -K vx0 rx-udp-gro-forwarding on rx-gro-list off
+```
+
+沒有這個，tailscaled 會印 `UDP GRO forwarding is suboptimally configured`，轉發的每個
+datagram 都各自走一次 stack，單核很快就滿。這是 Tailscale 官方對 exit node / subnet
+router 的建議設定。
+
 用戶端容器另外會把 `/etc/resolv.conf` 改寫成公眾 DNS（預設 `1.1.1.1,8.8.8.8`）：
 tunnel 會擋私有目的地位址，所以 LAN 的 DNS 從容器裡是到不了的。`CLIENT_DNS=`
 （空字串）可以保持 Docker 原本的設定。

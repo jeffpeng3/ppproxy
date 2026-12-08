@@ -94,6 +94,13 @@ ethtool -K vx0 tx-checksum-ip-generic off >/dev/null 2>&1 ||
   ethtool -K vx0 tx off >/dev/null 2>&1 ||
   echo "WARNING: could not disable the vxlan tx checksum offload"
 
+# Tailscale warns about this on exit nodes and subnet routers: without UDP GRO
+# forwarding every forwarded datagram goes through the stack on its own, and a
+# single core becomes the ceiling. See
+# https://tailscale.com/s/ethtool-config-udp-gro
+ethtool -K vx0 rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 ||
+  echo "WARNING: could not enable UDP GRO forwarding on vx0"
+
 # The tunnel drops private destinations, so a LAN resolver is unreachable from
 # inside the client. Point the container at public resolvers instead; set
 # CLIENT_DNS to an empty value to keep whatever Docker configured.
